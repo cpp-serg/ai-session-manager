@@ -101,9 +101,13 @@ Navigation is vim-style, and arrow keys work everywhere too.
 | `f1` | key help |
 | `q` `ctrl-c` | quit |
 
-In the transcript viewer: `j`/`k` scroll, `ctrl-f`/`ctrl-b` page, `gg`/`G` jump, `t` shows
-thinking blocks, `o` expands truncated tool output, `c` resumes the session as it does from
-the tree, `esc` or `q` returns to the tree.
+The transcript viewer shows your prompts, on a shaded background, and Claude's replies; tool
+calls are hidden until `t` shows them, each with its input and output. A reply or tool call
+longer than 10 lines is cut behind a `[ ▸ N more lines · enter ]` button. `j`/`k` scroll,
+`ctrl-f`/`ctrl-b` page, `gg`/`G` jump, `n`/`p` select the next/previous one that is cut,
+`enter` expands or collapses the selected one, `e` expands or collapses them all, `T` shows
+thinking blocks, `c` resumes the session as it does from the tree, `esc` or `q` returns to the
+tree.
 
 ## Notes
 

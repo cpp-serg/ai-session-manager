@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -1083,8 +1083,12 @@ KEYS (session viewer):
     ctrl-f ctrl-b     scroll a page
     ctrl-d ctrl-u     scroll half a page
     gg G              top / bottom
-    t                 show or hide thinking blocks
-    o                 expand or collapse tool output
+    n p               select the next / previous long reply or tool call
+    enter             expand or collapse the selected one; replies and
+                      tool calls longer than 10 lines are cut until expanded
+    e                 expand or collapse all of them
+    t                 show or hide tool calls, with their input and output
+    T                 show or hide thinking blocks
     c                 resume the session, as in the tree
     esc, q            back to the session tree
 ";
@@ -1227,8 +1231,11 @@ const HELP_VIEWER: &[(&str, &str)] = &[
     ("ctrl-d / ctrl-u", "scroll half a page"),
     ("gg / G, home / end", "top / bottom"),
     ("pgdn / pgup", "page down / up"),
-    ("t", "show or hide thinking blocks"),
-    ("o", "expand or collapse tool output"),
+    ("n / p", "select the next / previous long reply or tool call"),
+    ("enter", "expand or collapse the selected one"),
+    ("e", "expand or collapse all of them"),
+    ("t", "show or hide tool calls and their details"),
+    ("T", "show or hide thinking blocks"),
     ("c", "resume with `claude -r` and exit this app"),
     ("esc, q", "back to the session tree"),
     ("f1", "this help"),
@@ -1328,6 +1335,7 @@ fn handle_viewer_key(app: &mut App, key: KeyEvent, ctrl: bool) {
         KeyCode::Esc | KeyCode::Char('q') => {
             app.focus = Focus::Tree;
             app.viewer = None;
+            return;
         }
         KeyCode::Char('j') | KeyCode::Down => v.scroll_by(1),
         KeyCode::Char('k') | KeyCode::Up => v.scroll_by(-1),
@@ -1346,21 +1354,32 @@ fn handle_viewer_key(app: &mut App, key: KeyEvent, ctrl: bool) {
         }
         KeyCode::Home => v.scroll = 0,
         KeyCode::Char('G') | KeyCode::End => v.scroll = v.max_scroll(),
-        KeyCode::Char('t') => {
+        KeyCode::Char('t') if !ctrl => {
+            v.show_tools = !v.show_tools;
+            v.rebuild();
+        }
+        KeyCode::Char('T') => {
             v.show_thinking = !v.show_thinking;
             v.rebuild();
         }
-        KeyCode::Char('o') => {
-            v.expand_tools = !v.expand_tools;
-            v.rebuild();
+        KeyCode::Enter => {
+            if !v.toggle_selected() {
+                app.status = Some("nothing on screen to expand".into());
+            }
         }
+        KeyCode::Char('e') if !ctrl => v.toggle_all(),
+        KeyCode::Char('n') if !ctrl => v.select_step(1),
+        KeyCode::Char('p') if !ctrl => v.select_step(-1),
         KeyCode::Char('c') if !ctrl => {
             let path = v.path.clone();
             app.request_resume_file(&path);
+            return;
         }
         KeyCode::F(1) => app.help = true,
         _ => {}
     }
+    // Scrolling past the selected section moves the selection, so `Enter` acts on what is shown.
+    v.follow();
 }
 
 fn handle_tree_key(app: &mut App, key: KeyEvent, ctrl: bool) -> bool {
@@ -1518,7 +1537,7 @@ fn draw_viewer(f: &mut ratatui::Frame, app: &mut App) {
                 total,
                 pct,
                 if v.show_thinking { "  ·  thinking" } else { "" },
-                if v.expand_tools { "  ·  tools expanded" } else { "" },
+                if v.show_tools { "  ·  tool calls" } else { "" },
             ),
             Style::default().fg(META),
         ),
@@ -1528,12 +1547,29 @@ fn draw_viewer(f: &mut ratatui::Frame, app: &mut App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("session  (esc/q: back, j/k: scroll, t: thinking, o: tool output, c: resume, f1: help)"),
+            .title("session  (esc: back, n/p: next/prev, enter: expand, e: all, t: tools, T: thinking, c: resume, f1: help)"),
     );
     f.render_widget(head, chunks[0]);
 
     let end = (v.scroll + v.height as usize).min(total);
-    let visible: Vec<Line> = v.wrapped[v.scroll.min(total)..end].to_vec();
+    let sel = v.selected_layout();
+    let visible: Vec<Line> = (v.scroll.min(total)..end)
+        .map(|i| {
+            let mut line = v.wrapped[i].clone();
+            // Mark the selected section's header and light up its button: Enter acts on it.
+            let span = if Some(i) == sel.button {
+                line.spans.last_mut()
+            } else if Some(i) == sel.header {
+                line.spans.first_mut()
+            } else {
+                None
+            };
+            if let Some(span) = span {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
+            line
+        })
+        .collect();
     let body = Paragraph::new(visible).block(Block::default().borders(Borders::ALL));
     f.render_widget(body, chunks[1]);
 }
@@ -2146,16 +2182,60 @@ fn draw_confirm(f: &mut ratatui::Frame, app: &App) {
 // Session transcript viewer
 // ---------------------------------------------------------------------------
 
+/// Wrapped lines a reply or a tool call shows before the rest goes behind its expand button.
+const PREVIEW_LINES: usize = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Your prompt: never cut.
+    Question,
+    /// Claude's text (and thinking, when shown).
+    Reply,
+    /// One tool call with its details and its output.
+    Tool,
+}
+
+/// Where a section starts in the log: its line and its content part. It does not change
+/// when `t` or `T` re-render, so expansion and selection survive those toggles.
+type SecId = (usize, usize);
+
+/// One block of the transcript: a header and a body that is cut to `PREVIEW_LINES`
+/// unless expanded.
+struct Section {
+    id: SecId,
+    kind: Kind,
+    header: Option<Line<'static>>,
+    body: Vec<Line<'static>>,
+}
+
+/// Where one section landed in `Viewer::wrapped`.
+#[derive(Clone, Copy, Default)]
+struct SecLayout {
+    /// First line; the blank line separating it from the previous section is not part of it.
+    start: usize,
+    /// One past the last line; equal to `start` for a section with nothing to show.
+    end: usize,
+    header: Option<usize>,
+    /// The expand / collapse line, present only when the body is longer than the preview.
+    button: Option<usize>,
+}
+
 struct Viewer {
     title: String,
     path: PathBuf,
-    logical: Vec<Line<'static>>,
+    sections: Vec<Section>,
+    /// Parallel to `sections`, once wrapped.
+    layout: Vec<SecLayout>,
     wrapped: Vec<Line<'static>>,
     wrap_width: u16,
     scroll: usize,
     height: u16,
     show_thinking: bool,
-    expand_tools: bool,
+    show_tools: bool,
+    /// Sections shown in full.
+    expanded: HashSet<SecId>,
+    /// The section `Enter` acts on: always one with a button, and always on screen.
+    selected: Option<SecId>,
     /// Jump to the bottom on the first draw, once wrapping knows the real height.
     pending_end: bool,
     /// Raw file text, kept so the toggles can re-render without touching disk.
@@ -2167,13 +2247,16 @@ impl Viewer {
         let mut v = Viewer {
             title,
             path,
-            logical: Vec::new(),
+            sections: Vec::new(),
+            layout: Vec::new(),
             wrapped: Vec::new(),
             wrap_width: 0,
             scroll: 0,
             height: 1,
             show_thinking: false,
-            expand_tools: false,
+            show_tools: false,
+            expanded: HashSet::new(),
+            selected: None,
             pending_end: true,
             source,
         };
@@ -2182,19 +2265,196 @@ impl Viewer {
     }
 
     fn rebuild(&mut self) {
-        self.logical = render_transcript(&self.source, self.show_thinking, self.expand_tools);
-        self.wrap_width = 0; // force re-wrap on next draw
+        self.sections = render_transcript(&self.source, self.show_thinking, self.show_tools);
+        self.relayout();
     }
 
     fn ensure_wrapped(&mut self, width: u16) {
         if width != self.wrap_width {
-            self.wrapped = self
-                .logical
-                .iter()
-                .flat_map(|l| wrap_line(l, width as usize))
-                .collect();
-            self.wrap_width = width;
-            self.clamp();
+            self.relayout_at(width);
+        }
+    }
+
+    fn relayout(&mut self) {
+        if self.wrap_width != 0 {
+            self.relayout_at(self.wrap_width);
+        } // else never drawn yet; the first draw wraps
+    }
+
+    /// Re-wrap, keeping the section at the top of the view where it was. A section that
+    /// shrank out of view above (a collapse) brings its top back instead.
+    fn relayout_at(&mut self, width: u16) {
+        let anchor = self
+            .layout
+            .iter()
+            .position(|l| l.end > l.start && l.end > self.scroll)
+            .and_then(|i| {
+                let off = self.scroll as isize - self.layout[i].start as isize;
+                self.sections.get(i).map(|s| (s.id, off))
+            });
+        self.rewrap(width);
+        if let Some((id, off)) = anchor
+            && let Some(i) = self.sections.iter().position(|s| s.id == id)
+        {
+            let l = self.layout[i];
+            let s = (l.start as isize + off).max(0) as usize;
+            self.scroll = if s >= l.end { l.start } else { s };
+        }
+        self.clamp();
+        self.follow();
+    }
+
+    fn rewrap(&mut self, width: u16) {
+        let w = width as usize;
+        let mut out: Vec<Line<'static>> = Vec::new();
+        self.layout.clear();
+        // A Claude header with nothing under it yet sits right on top of the tool call after it.
+        let mut prev_bare_header = false;
+        for s in &self.sections {
+            if s.header.is_none() && s.body.is_empty() {
+                self.layout.push(SecLayout {
+                    start: out.len(),
+                    end: out.len(),
+                    ..SecLayout::default()
+                });
+                continue;
+            }
+            if !out.is_empty() && !prev_bare_header {
+                out.push(Line::from(""));
+            }
+            prev_bare_header = s.body.is_empty();
+            let paint = |l: Line<'static>| {
+                if s.kind == Kind::Question {
+                    fill_bg(l, QUESTION_BG, w)
+                } else {
+                    l
+                }
+            };
+            let start = out.len();
+            let mut header = None;
+            let mut button = None;
+            if let Some(h) = &s.header {
+                header = Some(out.len());
+                out.extend(wrap_line(h, w).into_iter().map(paint));
+            }
+            let body: Vec<Line<'static>> =
+                s.body.iter().flat_map(|l| wrap_line(l, w)).map(paint).collect();
+            let n = body.len();
+            if s.kind == Kind::Question || n <= PREVIEW_LINES {
+                out.extend(body);
+            } else if self.expanded.contains(&s.id) {
+                out.extend(body);
+                button = Some(out.len());
+                out.push(button_line("▴ collapse".to_string()));
+            } else {
+                out.extend(body.into_iter().take(PREVIEW_LINES));
+                button = Some(out.len());
+                let more = n - PREVIEW_LINES;
+                out.push(button_line(format!(
+                    "▸ {} more line{}",
+                    more,
+                    if more == 1 { "" } else { "s" }
+                )));
+            }
+            self.layout.push(SecLayout {
+                start,
+                end: out.len(),
+                header,
+                button,
+            });
+        }
+        if out.is_empty() {
+            out.push(Line::from(Span::styled(
+                "  (no renderable messages in this session)".to_string(),
+                Style::default().fg(META).add_modifier(Modifier::ITALIC),
+            )));
+        }
+        self.wrapped = out;
+        self.wrap_width = width;
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let id = self.selected?;
+        self.sections.iter().position(|s| s.id == id)
+    }
+
+    /// Layout of the selected section, for `draw_viewer` to highlight.
+    fn selected_layout(&self) -> SecLayout {
+        self.selected_index()
+            .and_then(|i| self.layout.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    /// Keep the selection on screen: when it scrolls away, or was dropped by a toggle, the
+    /// nearest visible expandable section takes it; with none visible there is no selection.
+    fn follow(&mut self) {
+        let top = self.scroll;
+        let bot = self.scroll + self.height as usize;
+        let candidate = |l: &SecLayout| l.button.is_some() && l.start < bot && l.end > top;
+        let cur = self.selected_index().and_then(|i| self.layout.get(i));
+        if cur.is_some_and(candidate) {
+            return;
+        }
+        let above = cur.is_some_and(|l| l.end <= top);
+        let pick = if above {
+            self.layout.iter().position(candidate)
+        } else {
+            self.layout.iter().rposition(candidate)
+        };
+        self.selected = pick.map(|i| self.sections[i].id);
+    }
+
+    /// Expand or collapse the selected section; false when nothing is selected.
+    fn toggle_selected(&mut self) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        self.relayout();
+        true
+    }
+
+    /// Expand every long section, or collapse them all when none is left collapsed.
+    fn toggle_all(&mut self) {
+        let some_collapsed = self
+            .layout
+            .iter()
+            .zip(&self.sections)
+            .any(|(l, s)| l.button.is_some() && !self.expanded.contains(&s.id));
+        if some_collapsed {
+            self.expanded = self.sections.iter().map(|s| s.id).collect();
+        } else {
+            self.expanded.clear();
+        }
+        self.relayout();
+    }
+
+    /// Select the next (`dir` > 0) or previous expandable section and scroll it to the top.
+    fn select_step(&mut self, dir: isize) {
+        let mut i = match self.selected_index() {
+            Some(i) => i as isize,
+            // Nothing selected: start from the top of the view, and include that section.
+            None => {
+                self.layout
+                    .iter()
+                    .position(|l| l.end > self.scroll)
+                    .unwrap_or(self.layout.len()) as isize
+                    - dir
+            }
+        };
+        loop {
+            i += dir;
+            let Some(l) = usize::try_from(i).ok().and_then(|u| self.layout.get(u)) else {
+                return;
+            };
+            if l.button.is_some() {
+                self.selected = Some(self.sections[i as usize].id);
+                self.scroll = l.start;
+                self.clamp();
+                return;
+            }
         }
     }
 
@@ -2212,6 +2472,30 @@ impl Viewer {
     }
 }
 
+/// Paint a line's background and pad it to `width`, so a prompt reads as one solid block.
+fn fill_bg(mut line: Line<'static>, bg: Color, width: usize) -> Line<'static> {
+    for span in &mut line.spans {
+        span.style = span.style.bg(bg);
+    }
+    let pad = width.saturating_sub(line_width(&line));
+    if pad > 0 {
+        line.spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+    }
+    line
+}
+
+/// The expand / collapse "button" under a long section. `draw_viewer` highlights it on
+/// the selected section, so its label is the last span.
+fn button_line(label: String) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("[ {}  ·  enter ]", label),
+            Style::default().fg(Color::LightYellow),
+        ),
+    ])
+}
+
 fn ts_hhmm(v: &serde_json::Value) -> String {
     v.get("timestamp")
         .and_then(|t| t.as_str())
@@ -2219,26 +2503,71 @@ fn ts_hhmm(v: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-/// One-line summary of a tool call's most interesting argument.
-fn tool_summary(name: &str, input: &serde_json::Value) -> String {
+/// The argument of a tool call that says the most about it.
+fn tool_main_arg(name: &str, input: &serde_json::Value) -> Option<String> {
     let pick = |k: &str| input.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
-    let raw = match name {
+    match name {
         "Bash" => pick("command").or_else(|| pick("description")),
-        "Read" | "Write" | "NotebookEdit" => pick("file_path"),
-        "Edit" => pick("file_path"),
-        "Grep" => pick("pattern"),
-        "Glob" => pick("pattern"),
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => pick("file_path"),
+        "Grep" | "Glob" => pick("pattern"),
         "Task" | "Agent" => pick("description").or_else(|| pick("prompt")),
         "WebFetch" => pick("url"),
         "WebSearch" => pick("query"),
         _ => None,
     }
-    .unwrap_or_else(|| input.to_string());
+}
+
+/// One-line summary of a tool call's most interesting argument.
+fn tool_summary(name: &str, input: &serde_json::Value) -> String {
+    let raw = tool_main_arg(name, input).unwrap_or_else(|| input.to_string());
     let one = raw.split('\n').next().unwrap_or("").trim().to_string();
     if one.chars().count() > 120 {
         format!("{}…", one.chars().take(120).collect::<String>())
     } else {
         one
+    }
+}
+
+/// The details of a tool call beyond its one-line summary: a whole multi-line command,
+/// an edit's old and new text, a written file, a subagent's prompt.
+fn tool_details(name: &str, input: &serde_json::Value) -> Vec<Line<'static>> {
+    let arg = Style::default().fg(Color::Indexed(180));
+    let old = Style::default().fg(Color::LightRed);
+    let new = Style::default().fg(Color::LightGreen);
+    let text = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let lines = |s: &str, prefix: &str, st: Style| -> Vec<Line<'static>> {
+        s.lines()
+            .map(|l| Line::from(Span::styled(format!("    {}{}", prefix, l), st)))
+            .collect()
+    };
+    let edit = |e: &serde_json::Value| -> Vec<Line<'static>> {
+        let get = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let mut out = lines(get("old_string"), "- ", old);
+        out.extend(lines(get("new_string"), "+ ", new));
+        out
+    };
+    match name {
+        "Edit" => edit(input),
+        "MultiEdit" => input
+            .get("edits")
+            .and_then(|e| e.as_array())
+            .map(|a| a.iter().flat_map(edit).collect())
+            .unwrap_or_default(),
+        "Write" => lines(&text("content"), "", arg),
+        "Task" | "Agent" => lines(&text("prompt"), "", arg),
+        _ => match tool_main_arg(name, input) {
+            // Already whole in the summary.
+            Some(a) if !a.contains('\n') && a.chars().count() <= 120 => Vec::new(),
+            Some(a) => lines(&a, "", arg),
+            None => {
+                let s = serde_json::to_string_pretty(input).unwrap_or_default();
+                if s.lines().count() <= 1 && s.chars().count() <= 120 {
+                    Vec::new()
+                } else {
+                    lines(&s, "", arg)
+                }
+            }
+        },
     }
 }
 
@@ -2254,20 +2583,32 @@ fn tool_result_text(c: &serde_json::Value) -> String {
     }
 }
 
-const TOOL_PREVIEW_LINES: usize = 6;
+/// Append a paragraph-like block, separated from what is already there by one blank line.
+fn push_block(body: &mut Vec<Line<'static>>, lines: Vec<Line<'static>>) {
+    if body.last().is_some_and(|l| line_width(l) != 0) {
+        body.push(Line::from(""));
+    }
+    body.extend(lines);
+    while body.last().is_some_and(|l| line_width(l) == 0) {
+        body.pop();
+    }
+}
 
-/// Build the transcript for one session file, in file order.
-fn render_transcript(source: &str, show_thinking: bool, expand_tools: bool) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
+/// Build the transcript for one session file as sections, in file order: each prompt,
+/// then Claude's reply up to the next prompt. Without `show_tools` the reply is one text
+/// section; with it, tool calls split the text and each becomes a section of its own.
+fn render_transcript(source: &str, show_thinking: bool, show_tools: bool) -> Vec<Section> {
+    let mut secs: Vec<Section> = Vec::new();
+    // tool_use id → its section, where the result that comes later is attached.
+    let mut tool_secs: HashMap<String, usize> = HashMap::new();
+    // Whether the current prompt's reply has its Claude header yet.
+    let mut in_reply = false;
     let user_style = Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD);
     let asst_style = Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD);
     let meta = Style::default().fg(META);
     let dim = Style::default().fg(META).add_modifier(Modifier::ITALIC);
 
-    let push_header = |out: &mut Vec<Line<'static>>, label: &str, st: Style, ts: String, side: bool| {
-        if !out.is_empty() {
-            out.push(Line::from(""));
-        }
+    let header = |label: &str, st: Style, ts: String, side: bool| -> Line<'static> {
         let mut spans = vec![Span::styled(format!("▌ {}", label), st)];
         if side {
             spans.push(Span::styled("  (subagent)", meta));
@@ -2275,10 +2616,10 @@ fn render_transcript(source: &str, show_thinking: bool, expand_tools: bool) -> V
         if !ts.is_empty() {
             spans.push(Span::styled(format!("  {}", ts), meta));
         }
-        out.push(Line::from(spans));
+        Line::from(spans)
     };
 
-    for raw in source.lines() {
+    for (ln, raw) in source.lines().enumerate() {
         let v: serde_json::Value = match serde_json::from_str(raw) {
             Ok(v) => v,
             Err(_) => continue,
@@ -2288,125 +2629,145 @@ fn render_transcript(source: &str, show_thinking: bool, expand_tools: bool) -> V
         let is_meta = v.get("isMeta").and_then(|b| b.as_bool()) == Some(true);
         let content = v.get("message").and_then(|m| m.get("content"));
 
+        // Open the reply with its Claude header the first time it has something to show.
+        let mut open_reply = |secs: &mut Vec<Section>, id: SecId| {
+            if !in_reply {
+                secs.push(Section {
+                    id,
+                    kind: Kind::Reply,
+                    header: Some(header("Claude", asst_style, ts_hhmm(&v), side)),
+                    body: Vec::new(),
+                });
+                in_reply = true;
+            }
+        };
+        // Text goes into the reply section in progress, or a new one after a tool call.
+        let push_text = |secs: &mut Vec<Section>, id: SecId, lines: Vec<Line<'static>>| {
+            match secs.last_mut() {
+                Some(s) if s.kind == Kind::Reply => push_block(&mut s.body, lines),
+                _ => secs.push(Section {
+                    id,
+                    kind: Kind::Reply,
+                    header: None,
+                    body: lines,
+                }),
+            }
+        };
+
         match ty {
-            "user" if !is_meta => match content {
-                Some(serde_json::Value::String(s)) => {
-                    let text = clean_prompt(s);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    push_header(&mut out, "You", user_style, ts_hhmm(&v), side);
-                    out.extend(md_to_lines(&text, "  "));
-                }
-                Some(serde_json::Value::Array(parts)) => {
-                    for p in parts {
-                        match p.get("type").and_then(|t| t.as_str()) {
-                            Some("text") => {
-                                let t = p.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                                let text = clean_prompt(t);
-                                if !text.is_empty() {
-                                    push_header(&mut out, "You", user_style, ts_hhmm(&v), side);
-                                    out.extend(md_to_lines(&text, "  "));
+            "user" if !is_meta => {
+                // A prompt opens a new turn; a tool result goes under its tool call.
+                let mut prompt: Vec<String> = Vec::new();
+                match content {
+                    Some(serde_json::Value::String(s)) => prompt.push(clean_prompt(s)),
+                    Some(serde_json::Value::Array(parts)) => {
+                        for (pi, p) in parts.iter().enumerate() {
+                            match p.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    let t = p.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                                    prompt.push(clean_prompt(t));
                                 }
+                                Some("tool_result") if show_tools => {
+                                    let body = tool_result_text(
+                                        p.get("content").unwrap_or(&serde_json::Value::Null),
+                                    );
+                                    let is_err =
+                                        p.get("is_error").and_then(|b| b.as_bool()) == Some(true);
+                                    let style = if is_err {
+                                        Style::default().fg(Color::LightRed)
+                                    } else {
+                                        meta
+                                    };
+                                    let mut lines: Vec<Line<'static>> = body
+                                        .lines()
+                                        .map(|l| Line::from(Span::styled(format!("    {}", l), style)))
+                                        .collect();
+                                    if lines.is_empty() {
+                                        lines.push(Line::from(Span::styled(
+                                            "    (no output)".to_string(),
+                                            dim,
+                                        )));
+                                    }
+                                    let id = p.get("tool_use_id").and_then(|t| t.as_str());
+                                    match id.and_then(|id| tool_secs.get(id)) {
+                                        Some(&i) => {
+                                            // Keep the output apart from a multi-line input.
+                                            let body = &mut secs[i].body;
+                                            if !body.is_empty() {
+                                                body.push(Line::from(""));
+                                            }
+                                            body.extend(lines);
+                                        }
+                                        None => secs.push(Section {
+                                            id: (ln, pi),
+                                            kind: Kind::Tool,
+                                            header: Some(Line::from(Span::styled(
+                                                "  ⚙ result".to_string(),
+                                                Style::default()
+                                                    .fg(Color::LightYellow)
+                                                    .add_modifier(Modifier::BOLD),
+                                            ))),
+                                            body: lines,
+                                        }),
+                                    }
+                                }
+                                _ => {}
                             }
-                            Some("tool_result") => {
-                                let body = tool_result_text(
-                                    p.get("content").unwrap_or(&serde_json::Value::Null),
-                                );
-                                let is_err = p
-                                    .get("is_error")
-                                    .and_then(|b| b.as_bool())
-                                    == Some(true);
-                                let lines: Vec<&str> = body.lines().collect();
-                                let shown = if expand_tools {
-                                    lines.len()
-                                } else {
-                                    lines.len().min(TOOL_PREVIEW_LINES)
-                                };
-                                let style = if is_err {
-                                    Style::default().fg(Color::LightRed)
-                                } else {
-                                    meta
-                                };
-                                for l in lines.iter().take(shown) {
-                                    out.push(Line::from(Span::styled(
-                                        format!("    {}", l),
-                                        style,
-                                    )));
-                                }
-                                if lines.len() > shown {
-                                    out.push(Line::from(Span::styled(
-                                        format!(
-                                            "    … {} more lines (o to expand)",
-                                            lines.len() - shown
-                                        ),
-                                        dim,
-                                    )));
-                                }
-                            }
-                            _ => {}
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+                prompt.retain(|t| !t.is_empty());
+                if !prompt.is_empty() {
+                    secs.push(Section {
+                        id: (ln, 0),
+                        kind: Kind::Question,
+                        header: Some(header("You", user_style, ts_hhmm(&v), side)),
+                        body: md_to_lines(&prompt.join("\n\n"), "  "),
+                    });
+                    in_reply = false;
+                }
+            }
             "assistant" => {
-                if let Some(serde_json::Value::Array(parts)) = content {
-                    let mut headed = false;
-                    for p in parts {
-                        match p.get("type").and_then(|t| t.as_str()) {
-                            Some("text") => {
-                                let t = p.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                                if t.trim().is_empty() {
-                                    continue;
-                                }
-                                if !headed {
-                                    push_header(
-                                        &mut out,
-                                        "Claude",
-                                        asst_style,
-                                        ts_hhmm(&v),
-                                        side,
-                                    );
-                                    headed = true;
-                                }
-                                out.extend(md_to_lines(t, "  "));
+                let Some(serde_json::Value::Array(parts)) = content else {
+                    continue;
+                };
+                for (pi, p) in parts.iter().enumerate() {
+                    let id = (ln, pi);
+                    match p.get("type").and_then(|t| t.as_str()) {
+                        Some("text") => {
+                            let t = p.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                            if t.trim().is_empty() {
+                                continue;
                             }
-                            Some("thinking") if show_thinking => {
-                                let t = p
-                                    .get("thinking")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("");
-                                if t.trim().is_empty() {
-                                    continue;
-                                }
-                                if !headed {
-                                    push_header(
-                                        &mut out,
-                                        "Claude",
-                                        asst_style,
-                                        ts_hhmm(&v),
-                                        side,
-                                    );
-                                    headed = true;
-                                }
-                                out.push(Line::from(Span::styled(
-                                    "  thinking".to_string(),
-                                    dim,
-                                )));
-                                for l in t.lines() {
-                                    out.push(Line::from(Span::styled(
-                                        format!("  {}", l),
-                                        dim,
-                                    )));
-                                }
+                            open_reply(&mut secs, id);
+                            push_text(&mut secs, id, md_to_lines(t, "  "));
+                        }
+                        Some("thinking") if show_thinking => {
+                            let t = p.get("thinking").and_then(|t| t.as_str()).unwrap_or("");
+                            if t.trim().is_empty() {
+                                continue;
                             }
-                            Some("tool_use") => {
-                                let name =
-                                    p.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-                                let input =
-                                    p.get("input").unwrap_or(&serde_json::Value::Null);
-                                out.push(Line::from(vec![
+                            let mut lines =
+                                vec![Line::from(Span::styled("  thinking".to_string(), dim))];
+                            lines.extend(
+                                t.lines()
+                                    .map(|l| Line::from(Span::styled(format!("  {}", l), dim))),
+                            );
+                            open_reply(&mut secs, id);
+                            push_text(&mut secs, id, lines);
+                        }
+                        Some("tool_use") if show_tools => {
+                            let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                            let input = p.get("input").unwrap_or(&serde_json::Value::Null);
+                            open_reply(&mut secs, id);
+                            if let Some(tid) = p.get("id").and_then(|t| t.as_str()) {
+                                tool_secs.insert(tid.to_string(), secs.len());
+                            }
+                            secs.push(Section {
+                                id,
+                                kind: Kind::Tool,
+                                header: Some(Line::from(vec![
                                     Span::styled(
                                         format!("  ⚙ {} ", name),
                                         Style::default()
@@ -2414,24 +2775,18 @@ fn render_transcript(source: &str, show_thinking: bool, expand_tools: bool) -> V
                                             .add_modifier(Modifier::BOLD),
                                     ),
                                     Span::styled(tool_summary(name, input), meta),
-                                ]));
-                            }
-                            _ => {}
+                                ])),
+                                body: tool_details(name, input),
+                            });
                         }
+                        _ => {}
                     }
                 }
             }
             _ => {}
         }
     }
-
-    if out.is_empty() {
-        out.push(Line::from(Span::styled(
-            "  (no renderable messages in this session)".to_string(),
-            dim,
-        )));
-    }
-    out
+    secs
 }
 // ---------------------------------------------------------------------------
 // Markdown -> ratatui lines
@@ -2556,6 +2911,8 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
 
 const CODE: Color = Color::Indexed(114);
 const META: Color = Color::Indexed(244);
+/// Background behind your prompts in the viewer, to set them apart from Claude's replies.
+const QUESTION_BG: Color = Color::Indexed(236);
 
 /// Render a markdown string to styled lines, every line prefixed with `indent`.
 fn md_to_lines(src: &str, indent: &str) -> Vec<Line<'static>> {
